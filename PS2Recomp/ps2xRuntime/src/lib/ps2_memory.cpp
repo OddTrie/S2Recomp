@@ -1,5 +1,6 @@
 #include "runtime/ps2_memory.h"
 #include "runtime/ps2_address.h"
+#include "runtime/ps2_host_cpu.h"
 #include "runtime/gs/gs_frontend.h"
 #include "ps2_log.h"
 #include <atomic>
@@ -796,7 +797,13 @@ namespace
         // PS2X_GS_FEED_SPIN=n: pause loops to wait for the next packet before sleeping (0 = sleep at
         // once). The VIF1 worker pushes ~85k packets/s in busy scenes, and waking a sleeping feed
         // thread is a kernel call on the worker for most of them.
-        static const int spin = [] { const char *e = std::getenv("PS2X_GS_FEED_SPIN"); return e ? std::atoi(e) : 2000; }();
+        // On small CPU masks the spin competes with EE/VU1 for the same cores. Sleep instead;
+        // larger machines retain the short spin that avoids frequent producer-side wakeups.
+        static const int spin = [] {
+            const char *e = std::getenv("PS2X_GS_FEED_SPIN");
+            return e ? std::max(0, std::atoi(e)) : (ps2xHostCpu().logical <= 4 ? 0 : 2000);
+        }();
+        std::fprintf(stderr, "[gs-feed] idle spin: %d pause loops\n", spin);
         for (;;)
         {
             if (spin > 0 && f->queue.empty() && !f->stop)
