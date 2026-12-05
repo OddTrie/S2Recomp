@@ -579,15 +579,17 @@ flat out uvec4 vS0;
 flat out uvec4 vS1;
 flat out uint vSnap;
 flat out uint vClampOn;
+flat out uint vFlags;
 flat out vec4 vClamp;
 noperspective out vec4 vColor;
 noperspective out vec3 vSTQ;
 out float gl_ClipDistance[4];
 void main()
 {
-    int i = (uStateBase + int(aState & 0x3FFFFFFFu)) * 2;
+    int i = (uStateBase + int(aState & 0x0FFFFFFFu)) * 2;
     vSnap = aState >> 31u;
     vClampOn = (aState >> 30u) & 1u;
+    vFlags = (aState >> 28u) & 3u;
     vClamp = aClamp;
     vS0 = texelFetch(uStates, i);
     vS1 = texelFetch(uStates, i + 1);
@@ -633,6 +635,7 @@ flat in uvec4 vS0;
 flat in uvec4 vS1;
 flat in uint vSnap;        // 1:1 texture mapping: sample at the GS pixel centre (no half-texel bleed)
 flat in uint vClampOn;     // sprite: keep s/t within what its 1x pixel centres sample (q is 1)
+flat in uint vFlags;       // bit0 the primitive reads uHiTex (when uHiSrc), bit1 plain in a blended batch: factor 1
 flat in vec4 vClamp;
 noperspective in vec4 vColor;
 noperspective in vec3 vSTQ;
@@ -741,7 +744,7 @@ uvec4 sampleTexture(vec3 stq, vec2 dx, vec2 dy)
     }
     float tu = stq.x * invQ * float(tw);
     float tv = stq.y * invQ * float(th);
-    bool hi = uHiSrc;
+    bool hi = uHiSrc && (vFlags & 1u) != 0u;
     if (hi)
     {
         tu *= float(uScale);
@@ -800,12 +803,13 @@ void main()
     ivec2 p = hp / uScale;
     vec2 dx = dFdx(vSTQ.xy), dy = dFdy(vSTQ.xy); // before any discard (uniform control flow)
     vec3 stq = vSTQ;
-    if (vSnap != 0u && !uHiSrc && !uRepl)
+    bool hiPrim = uHiSrc && (vFlags & 1u) != 0u;
+    if (vSnap != 0u && !hiPrim && !uRepl)
     {
         vec2 off = (vec2(p) + 0.5) * float(uScale) - gl_FragCoord.xy;
         stq.xy += dx * off.x + dy * off.y;
     }
-    if (vClampOn != 0u && !uHiSrc && !uRepl)
+    if (vClampOn != 0u && !hiPrim && !uRepl)
         stq.xy = clamp(stq.xy, vClamp.xy, vClamp.zw);
     uvec4 c = uvec4(clamp(floor(vColor + 0.001), 0.0, 255.0));
     if ((vS0.x & (1u << 26u)) != 0u)
@@ -822,6 +826,7 @@ void main()
         else if (atst == 5u) pass = c.a >= aref;
         else if (atst == 6u) pass = c.a > aref;
         else if (atst == 7u) pass = c.a != aref;
+        if ((vS0.z & 1u) == 0u) pass = true; // no alpha test on this primitive (merged into a tested batch)
         if ((uAlphaMode == 1) != pass) discard;
     }
 #endif
@@ -841,6 +846,8 @@ void main()
     uint ca = csel == 0u ? c.a : (csel == 1u ? (uFrameCt24 ? 128u : oldA) : ((vS0.z >> 13u) & 255u));
     vec3 rgb = vec3(c.rgb);
     oFactor = vec4(min(float(ca) / 128.0, 1.0));
+    if ((vFlags & 2u) != 0u)
+        oFactor = vec4(1.0); // Cs * 1 + Cd * 0 under the batch's SRC1_ALPHA blend: the unblended colour
     if (uOutMode == 2)
     {
         ivec3 cs = ivec3(c.rgb), cd = ivec3(oldC);
@@ -1098,7 +1105,7 @@ public:
     {
         bool result = false;
         call([&] {
-            flushDraw();
+            flushFor(FwClear);
             const uint32_t fbp = context.frame.fbp * 32u;
             const PageMask m = rectPages(context.frame.psm, fbp, std::max<uint32_t>(context.frame.fbw, 1u),
                                          context.scissor.x0, context.scissor.y0, context.scissor.x1, context.scissor.y1);
@@ -1118,7 +1125,7 @@ public:
         uint32_t value = 0;
         auto *self = const_cast<GSGpuBackend *>(this);
         self->call([&] {
-            self->flushDraw();
+            self->flushFor(FwVram);
             self->ensureCpu(rectPages(psm, base, std::max<uint32_t>(bw, 1u), static_cast<int>(x), static_cast<int>(y),
                                       static_cast<int>(x), static_cast<int>(y)));
             value = self->m_cpu.ReadVram(psm, base, bw, x, y);
@@ -1128,7 +1135,7 @@ public:
     void WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value) override
     {
         call([=] {
-            flushDraw();
+            flushFor(FwVram);
             const PageMask m = rectPages(psm, base, std::max<uint32_t>(bw, 1u), static_cast<int>(x), static_cast<int>(y),
                                          static_cast<int>(x), static_cast<int>(y));
             ensureCpu(m);
@@ -1140,7 +1147,7 @@ public:
     {
         auto *self = const_cast<GSGpuBackend *>(this);
         self->call([&] {
-            self->flushDraw();
+            self->flushFor(FwVram);
             self->ensureCpu(PageMask().set());
             self->m_cpu.SnapshotVram(out);
         });
@@ -1243,6 +1250,11 @@ private:
             m_space.wait(lock, [&] { return m_pending.prims.size() < kMaxQueuedPrims || m_stop; });
     }
 
+    static bool chunkFlushAlways()
+    {
+        static const bool on = [] { const char *e = std::getenv("PS2X_GS_GPU_CHUNKFLUSH"); return e && *e == '1'; }();
+        return on;
+    }
     void workerMain()
     {
         ThreadNaming::SetCurrentThreadName("GsGpu");
@@ -1282,9 +1294,20 @@ private:
             {
                 std::lock_guard<std::mutex> process(m_processMutex);
                 execute(work);
-                flushDraw();
-                if (m_glOk)
-                    gl.Flush();
+                // Keep the batch open into the next chunk when more work is already queued;
+                // flush only when the worker is about to wait (or with PS2X_GS_GPU_CHUNKFLUSH=1).
+                bool more = false;
+                if (!chunkFlushAlways())
+                {
+                    std::lock_guard<std::mutex> lock(m_mutex);
+                    more = !m_pending.cmds.empty() && !m_stop;
+                }
+                if (!more)
+                {
+                    flushFor(FwChunk);
+                    if (m_glOk)
+                        gl.Flush();
+                }
             }
             {
                 std::lock_guard<std::mutex> lock(m_mutex);
@@ -1455,6 +1478,8 @@ private:
     std::vector<StateRecord> m_records;
     DrawKey m_batchKey{};
     PageMask m_batchColor, m_batchDepth, m_batchTex;
+    PageMask m_batchTexLo; // texture pages of the batch's primitives that do not read the hi-res target
+    bool m_batchMixed = false; // the batch merged keys (mergeOn): no fast fill
     int m_bx0 = 0, m_by0 = 0, m_bx1 = -1, m_by1 = -1;
     // 16px tiles a copy-mode batch (DATE, alpha keep, blending) has drawn: the frame copy is taken once per
     // batch, so a primitive over pixels an earlier one in the batch wrote would read stale alpha/colour.
@@ -1569,7 +1594,7 @@ private:
         uint64_t prims = 0, draws = 0, cpuPrims = 0, wbPages = 0, loadPages = 0, upPages = 0, downPages = 0, presentPages = 0, copies = 0, rts = 0;
         uint64_t flushKey = 0, flushFeedback = 0, flushOverlap = 0, flushSingle = 0, singleTex = 0, copyPx = 0, barriers = 0;
         uint64_t presents = 0, reads = 0;
-        uint64_t hiSrcDraws = 0, hiSrcCopies = 0, hiSrcMiss = 0, snapPrims = 0, hiresFrames = 0, readsDeferred = 0, vtexSkipped = 0, decHits = 0, decMisses = 0, decTexels = 0, decInval = 0, decResets = 0, decChecked = 0, decCheckBad = 0;
+        uint64_t hiSrcDraws = 0, hiSrcCopies = 0, hiSrcMiss = 0, mergeSrc = 0, mergePlain = 0, mergeAte = 0, snapPrims = 0, hiresFrames = 0, readsDeferred = 0, readsSkipped = 0, readsSync = 0, vtexSkipped = 0, decHits = 0, decMisses = 0, decTexels = 0, decInval = 0, decResets = 0, decChecked = 0, decCheckBad = 0;
         uint64_t hdPrims = 0, hdRegions = 0, hdVerifies = 0, fastClears = 0, fastAlpha = 0, fastZeroAlpha = 0;
         double hdVerifyMs = 0.0;
         double presentMs = 0.0, waitMs = 0.0, flushMs = 0.0, issueMs = 0.0, copyMs = 0.0, throttleMs = 0.0;
@@ -1577,11 +1602,34 @@ private:
         double gpuMs = 0.0; // GPU time of this context's work (timer queries, PS2X_GS_GPU_STATS only)
         uint64_t gpuFrames = 0;
         uint64_t fsInvocations = 0, samplesPassed = 0; // pipeline statistics of the timed flushes (PS2X_GS_GPU_STATS only)
+        // Stats only: batches ended per FlushWhy, the GL draws and prims those batches issued, and draws beyond
+        // one per batch (second alpha-test pass, extra barrier ranges).
+        std::array<uint64_t, 20> flushBy{}, flushDrawsBy{}, flushPrimsBy{};
+        uint64_t drawsAfailPass = 0, drawsBarrierRange = 0;
     } m_stats;
+    // Why the next flushDraw ends the open batch (stats only; set right before the call, read at its start).
+    enum FlushWhy : int
+    {
+        FwOther, FwKey, FwVboFull, FwRecFull, FwFeedback, FwOverlap, FwSingle, FwCpuDraw, FwClutRing, FwClutLoad,
+        FwTransfer, FwUpload, FwPresent, FwPresentCopy, FwChunk, FwClear, FwVram, FwRescale, FwCount
+    };
+    static constexpr const char *kFlushWhyNames[FwCount] = {"other", "key", "vbofull", "recfull", "feedback", "overlap", "single", "cpudraw", "clutring", "clutload",
+                                                           "transfer", "upload", "present", "presentcopy", "chunk", "clear", "vram", "rescale"};
+    int m_flushWhy = FwOther;    // set by flushFor
+    int m_curFlushWhy = FwOther; // the flush being drawn
+    void flushFor(int why)
+    {
+        m_flushWhy = why;
+        flushDraw();
+        m_flushWhy = FwOther;
+    }
     double m_statsT0 = 0.0;
     std::map<std::string, uint64_t> m_cpuReasons;
+    std::map<std::string, uint64_t> m_keyPairs; // stats only: src key-flush transitions, whole run
+    std::map<uint32_t, uint64_t> m_keyWhy; // key-flush reasons: bitmask of changed DrawKey groups (stats only)
     std::map<const char *, uint64_t> m_hiresMiss;
     bool m_hiresShown = false; // the last present went out at internal resolution
+    int m_readsSkippedRun = 0;  // presents since the last GS-resolution read was issued (reads skipped while hires shows)
     std::array<GLsync, 2> m_frameFences{}; // one per present still on the GPU; bounds how far the worker runs ahead
     size_t m_frameFenceIdx = 0;
     std::vector<GLuint> m_gpuQueries; // GL_TIME_ELAPSED ring, one per flushDraw (PS2X_GS_GPU_STATS only)
@@ -2287,7 +2335,7 @@ private:
     // memory first) and is rebuilt at the new size as the game draws; one frame of extra work.
     void rescale(int scale, double perFrame)
     {
-        flushDraw();
+        flushFor(FwRescale);
         ensureVtex(PageMask().set());
         for (auto &rt : m_rts)
             deleteRt(*rt);
@@ -2643,7 +2691,7 @@ private:
     // ------------------------------------------------------------ primitives
     void cpuDraw(const Prim &p)
     {
-        flushDraw();
+        flushFor(FwCpuDraw);
         GSPrimitiveBatch b;
         b.state = m_state;
         b.vertexCount = p.count;
@@ -2901,7 +2949,7 @@ private:
         {
             if (!m_verts.empty())
                 ++m_stats.flushFeedback;
-            flushDraw(); // the texture reads what this batch draws: one primitive at a time
+            flushFor(FwFeedback); // the texture reads what this batch draws: one primitive at a time
             single = true;
             ++m_stats.singleTex;
             static const bool dbg = std::getenv("PS2X_GS_GPU_DEBUG_FEEDBACK") != nullptr;
@@ -2910,14 +2958,110 @@ private:
                              prim.type, ctx.frame.fbp, ctx.frame.fbw, ctx.frame.psm, ctx.zbuf.zbp, ctx.tex0.tbp0, ctx.tex0.tbw, ctx.tex0.psm,
                              m_state.textureWidth, m_state.textureHeight, bx0, by0, bx1, by1, m_key.outMode, m_key.copy, m_key.singlePrim);
         }
-        if (!m_verts.empty() && (std::memcmp(&m_key, &m_batchKey, sizeof(DrawKey)) != 0 ||
+        const bool primHi = m_key.srcOn != 0;
+        bool primPlain = false, merged = false;
+        if (mergeOn() && !m_verts.empty() && std::memcmp(&m_key, &m_batchKey, sizeof(DrawKey)) != 0)
+        {
+            // Keys that differ only in what a primitive can carry itself: whether it reads the hi-res target
+            // (vertex flag; the other primitives keep their vtex path) and an unblended primitive next to the
+            // usual SRC1_ALPHA blend (vertex flag: factor 1, so Cs * 1 + Cd * 0).
+            DrawKey nk = m_key, bk = m_batchKey;
+            bool srcMerge = false, plainMerge = false, batchPlain = false;
+            if (nk.srcOn != bk.srcOn && !nk.hdId && !bk.hdId)
+            {
+                DrawKey &from = nk.srcOn ? nk : bk, &to = nk.srcOn ? bk : nk;
+                to.srcOn = from.srcOn;
+                to.srcCls = from.srcCls;
+                to.srcBase = from.srcBase;
+                to.srcBw = from.srcBw;
+                srcMerge = true;
+            }
+            auto stdBlend = [](const DrawKey &x) {
+                return x.outMode == 1 && x.blendSrc == GL_SRC1_ALPHA && x.blendDst == GL_ONE_MINUS_SRC1_ALPHA && x.blendEq == GL_FUNC_ADD;
+            };
+            if ((nk.outMode == 0 && stdBlend(bk)) || (bk.outMode == 0 && stdBlend(nk)))
+            {
+                batchPlain = bk.outMode == 0;
+                DrawKey &from = batchPlain ? nk : bk, &to = batchPlain ? bk : nk;
+                to.outMode = from.outMode;
+                to.blendSrc = from.blendSrc;
+                to.blendDst = from.blendDst;
+                to.blendEq = from.blendEq;
+                to.selA = from.selA;
+                to.selB = from.selB;
+                to.selD = from.selD;
+                plainMerge = true;
+            }
+            // An untested primitive next to an alpha test with AFAIL KEEP (one pass, fails write nothing): the
+            // record's ate bit 0 makes the shader pass it, so it writes as it would unbatched.
+            bool ateMerge = false;
+            if (mergeLevel() >= 2 && nk.ate != bk.ate && (nk.ate ? nk.afail : bk.afail) == 0)
+            {
+                DrawKey &to = nk.ate ? bk : nk;
+                to.ate = 1;
+                to.afail = 0;
+                ateMerge = true;
+            }
+            if ((srcMerge || plainMerge || ateMerge) && std::memcmp(&nk, &bk, sizeof(DrawKey)) == 0)
+            {
+                m_batchKey = bk; // m_key stays this primitive's own key
+                m_batchMixed = true;
+                merged = true;
+                if (srcMerge)
+                    ++m_stats.mergeSrc;
+                if (ateMerge)
+                    ++m_stats.mergeAte;
+                if (plainMerge)
+                {
+                    ++m_stats.mergePlain;
+                    if (batchPlain)
+                        for (GpuVertex &bv : m_verts)
+                            bv.state |= 0x20000000u;
+                    else
+                        primPlain = true;
+                }
+            }
+        }
+        if (!m_verts.empty() && ((!merged && std::memcmp(&m_key, &m_batchKey, sizeof(DrawKey)) != 0) ||
                                  (m_verts.size() + 6) * sizeof(GpuVertex) > kVboBytes / 2 ||
                                  (m_records.size() + 1) * sizeof(StateRecord) > kStateBytes / 2))
         {
+            const int keyWhy = (!merged && std::memcmp(&m_key, &m_batchKey, sizeof(DrawKey)) != 0) ? FwKey
+                               : (m_verts.size() + 6) * sizeof(GpuVertex) > kVboBytes / 2   ? FwVboFull
+                                                                                            : FwRecFull;
             ++m_stats.flushKey;
-            flushDraw();
+            if (statsOn())
+            {
+                const DrawKey &a = m_key, &b = m_batchKey;
+                uint32_t m = 0;
+                m |= uint32_t(a.fbp != b.fbp || a.fbw != b.fbw || a.zbp != b.zbp || a.fcls != b.fcls || a.zcls != b.zcls || a.needH != b.needH) << 0;
+                m |= uint32_t(a.colorOn != b.colorOn || a.depthOn != b.depthOn || a.depthWrite != b.depthWrite || a.depthFunc != b.depthFunc) << 1;
+                m |= uint32_t(a.colorMask != b.colorMask) << 2;
+                m |= uint32_t(a.outMode != b.outMode || a.blendSrc != b.blendSrc || a.blendDst != b.blendDst || a.blendEq != b.blendEq) << 3;
+                m |= uint32_t(a.selA != b.selA || a.selB != b.selB || a.selD != b.selD || a.alphaKeep != b.alphaKeep) << 4;
+                m |= uint32_t(a.copy != b.copy || a.date != b.date) << 5;
+                m |= uint32_t(a.ate != b.ate || a.afail != b.afail) << 6;
+                m |= uint32_t(a.ct24 != b.ct24) << 7;
+                m |= uint32_t(a.srcOn != b.srcOn || a.srcCls != b.srcCls || a.srcBase != b.srcBase || a.srcBw != b.srcBw) << 8;
+                m |= uint32_t(a.hdId != b.hdId || a.hdWrap != b.hdWrap) << 9;
+                m |= uint32_t(a.singlePrim != b.singlePrim) << 10;
+                ++m_keyWhy[m]; // 0 = buffer full
+                if (m & (1u << 8))
+                {
+                    char buf[160];
+                    auto d = [](const DrawKey &x, char *o, size_t n) {
+                        return std::snprintf(o, n, "o%u b%x.%x.%x s%u%u%u k%u a%u%u c%u d%u%u%u src%u@%u.%u", x.outMode, x.blendSrc, x.blendDst, x.blendEq,
+                                             x.selA, x.selB, x.selD, x.alphaKeep, x.ate, x.afail, x.copy, x.depthOn, x.depthWrite, x.depthFunc, x.srcOn, x.srcBase, x.srcBw);
+                    };
+                    int l = d(b, buf, sizeof buf);
+                    l += std::snprintf(buf + l, sizeof buf - l, " -> ");
+                    d(a, buf + l, sizeof buf - l);
+                    ++m_keyPairs[buf];
+                }
+            }
+            flushFor(keyWhy);
         }
-        const int tx0 = std::min(bx0 / kCopyTile, kCopyGrid - 1), ty0 = std::min(by0 / kCopyTile, kCopyGrid - 1);
+        const int tx0 =std::min(bx0 / kCopyTile, kCopyGrid - 1), ty0 = std::min(by0 / kCopyTile, kCopyGrid - 1);
         const int tx1 = std::min(bx1 / kCopyTile, kCopyGrid - 1), ty1 = std::min(by1 / kCopyTile, kCopyGrid - 1);
         CopyPoly poly{};
         const bool polyArea = m_key.copy && copyPoly(v, nv, poly);
@@ -2948,13 +3092,14 @@ private:
             else if (hit)
             {
                 ++m_stats.flushOverlap;
-                flushDraw(); // re-copy so this primitive sees what the batch drew under it
+                flushFor(FwOverlap); // re-copy so this primitive sees what the batch drew under it
             }
         }
         if (m_verts.empty())
         {
             m_batchKey = m_key;
             m_recIndex = UINT32_MAX;
+            primPlain = false; // a flush above: the batch starts with this primitive's own key
         }
         if (m_recIndex == UINT32_MAX)
         {
@@ -2982,7 +3127,8 @@ private:
             ++m_stats.snapPrims;
         for (int i = 0; i < nv; ++i)
         {
-            v[i].state = m_recIndex | (snap ? 0x80000000u : 0u) | (clampTex ? 0x40000000u : 0u);
+            v[i].state = m_recIndex | (snap ? 0x80000000u : 0u) | (clampTex ? 0x40000000u : 0u) | (primPlain ? 0x20000000u : 0u) |
+                         (primHi ? 0x10000000u : 0u);
             m_verts.push_back(v[i]);
         }
         m_batchColor |= colorPages;
@@ -3002,7 +3148,11 @@ private:
             m_copyTilesUsed = true;
         }
         if (m_tme)
+        {
             m_batchTex |= m_texMask;
+            if (!primHi)
+                m_batchTexLo |= m_texMask;
+        }
         if (m_key.srcOn)
             m_batchSrc |= m_primSrcMask;
         m_bx0 = m_bx1 < m_bx0 ? bx0 : std::min(m_bx0, bx0);
@@ -3012,7 +3162,7 @@ private:
         if (single)
         {
             ++m_stats.flushSingle;
-            flushDraw();
+            flushFor(FwSingle);
         }
     }
 
@@ -3254,7 +3404,7 @@ private:
         // Rows are immutable once a batch references them; a full ring flushes first.
         int next = (m_clutRow + 1) % kClutRows;
         if (m_clutRowInBatch.test(static_cast<size_t>(next)))
-            flushDraw();
+            flushFor(FwClutRing);
         m_clutRow = next;
         std::memcpy(&m_clutRing[static_cast<size_t>(m_clutRow) * 512], m_clut.data(), 512 * sizeof(uint16_t));
         m_clutRowDirty.set(static_cast<size_t>(m_clutRow));
@@ -3299,7 +3449,7 @@ private:
         if (m_glOk)
         {
             if ((src & (m_batchColor | m_batchDepth)).any())
-                flushDraw();
+                flushFor(FwClutLoad);
             ensureCpu(src);
         }
         m_cpu.LoadClut(tex0, texclut); // keeps the CPU fallback rasterizer's CLUT in step
@@ -3361,7 +3511,7 @@ private:
     {
         if (!m_shadow)
             return;
-        flushDraw();
+        flushFor(FwTransfer);
         m_transfer = t;
         m_transferDest.reset();
         m_hdCapture = false;
@@ -3390,7 +3540,7 @@ private:
     {
         if (!m_shadow)
             return;
-        flushDraw();
+        flushFor(FwUpload);
         if (m_transferDest.any())
             ensureCpu(m_transferDest);
         m_cpu.UploadImage(data, size);
@@ -3506,7 +3656,7 @@ private:
     // a batch of its icons, which the normal draw then takes from vertex 6), else 0.
     size_t tryFastFill(const DrawKey &k, RenderTarget *crt, RenderTarget *zrt, GLuint hiTex)
     {
-        if (!crt || m_verts.size() < 6 || k.hdId || k.ate || k.date)
+        if (!crt || m_verts.size() < 6 || k.hdId || k.ate || k.date || m_batchMixed)
             return 0;
         const bool flat = !hiTex && !m_batchTex.any() && !k.srcOn;
         const bool clear = flat && k.outMode == 0 && k.alphaKeep == 0 && (!k.depthOn || (k.depthFunc == 1 && zrt));
@@ -3518,7 +3668,7 @@ private:
         if ((!clear && !alphaBit && !zeroAs) || (m_verts.size() != 6 && !zeroAs))
             return 0;
         const GpuVertex &v0 = m_verts[0];
-        const StateRecord &r0 = m_records[v0.state & 0x3FFFFFFFu];
+        const StateRecord &r0 = m_records[v0.state & 0x0FFFFFFFu];
         float xs[2] = {v0.x, v0.x}, ys[2] = {v0.y, v0.y};
         for (size_t i = 0; i < 6; ++i)
         {
@@ -3529,8 +3679,8 @@ private:
             {
                 // The sprite's two halves may each get a record (they differ only in texture words, which a
                 // zero As never reads); the words read below must match.
-                const StateRecord &r = m_records[v.state & 0x3FFFFFFFu];
-                if (!zeroAs || ((v.state ^ v0.state) & 0xC0000000u) || r.w[0] != r0.w[0] || r.w[2] != r0.w[2] ||
+                const StateRecord &r = m_records[v.state & 0x0FFFFFFFu];
+                if (!zeroAs || ((v.state ^ v0.state) & 0xF0000000u) || r.w[0] != r0.w[0] || r.w[2] != r0.w[2] ||
                     r.w[4] != r0.w[4] || r.w[5] != r0.w[5])
                     return 0;
             }
@@ -3559,7 +3709,7 @@ private:
         }
         if ((missing[0] ^ missing[1]) != 3)
             return 0;
-        const StateRecord &rec = m_records[v0.state & 0x3FFFFFFFu];
+        const StateRecord &rec = m_records[v0.state & 0x0FFFFFFFu];
         const int s = m_scale;
         auto px = [s](float c) { return static_cast<int>(std::ceil(c * s - 0.5f)); };
         const int x0 = std::max({px(xs[0]), static_cast<int>(rec.w[4] & 0xFFFFu) * s, 0});
@@ -3756,6 +3906,14 @@ private:
     }
 
     // PS2X_GS_DECCACHE=0 (diagnostic): decode every texel in the draw shader, as before the cache.
+    // PS2X_GS_GPU_MERGE: 0 one draw per key as before, 1 hi-src / plain-blend merging, 2 (default) also untested
+    // primitives into AFAIL KEEP alpha-test batches.
+    static int mergeLevel()
+    {
+        static const int lv = [] { const char *e = std::getenv("PS2X_GS_GPU_MERGE"); return e && *e >= '0' && *e <= '1' ? *e - '0' : 2; }();
+        return lv;
+    }
+    static bool mergeOn() { return mergeLevel() > 0; }
     static bool decCacheOn()
     {
         static const bool on = [] { const char *e = std::getenv("PS2X_GS_DECCACHE"); return !(e && *e == '0'); }();
@@ -3930,6 +4088,9 @@ private:
     {
         if (m_verts.empty())
             return;
+        m_curFlushWhy = m_flushWhy;
+        ++m_stats.flushBy[m_curFlushWhy];
+        m_stats.flushPrimsBy[m_curFlushWhy] += m_verts.size() / 3;
         beginGpuSpan();
         const DrawKey k = m_batchKey;
         ++m_useClock;
@@ -3960,7 +4121,11 @@ private:
             if (!hiTex)
                 ensureVtex(m_batchTex);
             else
+            {
+                if (m_batchTexLo.any())
+                    ensureVtex(m_batchTexLo); // merged primitives that sample through vtex
                 ++m_stats.vtexSkipped;
+            }
         }
         if (m_gpuQueryOpen && !m_spanTag.empty())
         {
@@ -4145,6 +4310,11 @@ private:
                     gl.DepthMask(ps.depthWrite ? GL_TRUE : GL_FALSE);
                     gl.DrawArrays(GL_TRIANGLES, firstVertex + static_cast<GLint>(v0), static_cast<GLsizei>(v1 - v0));
                     ++m_stats.draws;
+                    ++m_stats.flushDrawsBy[m_curFlushWhy];
+                    if (i > 0)
+                        ++m_stats.drawsAfailPass;
+                    else if (r > 0)
+                        ++m_stats.drawsBarrierRange;
                 }
             }
         }
@@ -4190,6 +4360,8 @@ private:
         m_batchColor.reset();
         m_batchDepth.reset();
         m_batchTex.reset();
+        m_batchTexLo.reset();
+        m_batchMixed = false;
         m_batchSrc.reset();
         m_bx0 = m_by0 = 0;
         m_bx1 = m_by1 = -1;
@@ -4356,8 +4528,62 @@ private:
                 std::fprintf(stderr, "[gsgpu]   frag rest (%zu passes) | ms draw %.2f setup %.2f\n", v.size() - 14, restDraw, restSetup);
             m_fragByTag.clear();
         }
-        std::fprintf(stderr, "[gsgpu]   presents %llu reads %llu (deferred %llu): %.1f ms (flush %.1f issue %.1f wait %.1f copy %.1f) throttle %.1f\n", (unsigned long long)m_stats.presents,
-                     (unsigned long long)m_stats.reads, (unsigned long long)m_stats.readsDeferred, m_stats.presentMs, m_stats.flushMs, m_stats.issueMs, m_stats.waitMs, m_stats.copyMs, m_stats.throttleMs);
+        std::fprintf(stderr, "[gsgpu]   presents %llu reads %llu (deferred %llu skipped %llu sync %llu): %.1f ms (flush %.1f issue %.1f wait %.1f copy %.1f) throttle %.1f\n", (unsigned long long)m_stats.presents,
+                     (unsigned long long)m_stats.reads, (unsigned long long)m_stats.readsDeferred, (unsigned long long)m_stats.readsSkipped, (unsigned long long)m_stats.readsSync, m_stats.presentMs, m_stats.flushMs, m_stats.issueMs, m_stats.waitMs, m_stats.copyMs, m_stats.throttleMs);
+        {
+            static const char *names[] = {"target", "depth", "cmask", "blend", "sel", "copy/date", "atest", "ct24", "src", "hd", "single"};
+            std::vector<std::pair<uint64_t, uint32_t>> v;
+            for (const auto &kv : m_keyWhy)
+                v.push_back({kv.second, kv.first});
+            std::sort(v.rbegin(), v.rend());
+            std::string line;
+            for (size_t i = 0; i < v.size() && i < 12; ++i)
+            {
+                std::string nm;
+                for (int bI = 0; bI < 11; ++bI)
+                    if (v[i].second & (1u << bI))
+                        nm += (nm.empty() ? "" : "+") + std::string(names[bI]);
+                if (nm.empty())
+                    nm = "full";
+                char buf[96];
+                std::snprintf(buf, sizeof(buf), " %s %llu", nm.c_str(), (unsigned long long)v[i].first);
+                line += buf;
+            }
+            if (!line.empty())
+                std::fprintf(stderr, "[gsgpu]   keyflush:%s | merged src %llu plain %llu ate %llu\n", line.c_str(),
+                             (unsigned long long)m_stats.mergeSrc, (unsigned long long)m_stats.mergePlain,
+                             (unsigned long long)m_stats.mergeAte);
+            m_keyWhy.clear();
+        }
+        {
+            // Every batch end by cause, largest first: batches (GL draws, prims) per cause.
+            std::vector<std::pair<uint64_t, int>> v;
+            for (int w = 0; w < FwCount; ++w)
+                if (m_stats.flushBy[w])
+                    v.push_back({m_stats.flushBy[w], w});
+            std::sort(v.rbegin(), v.rend());
+            std::string line;
+            uint64_t total = 0;
+            for (const auto &e : v)
+            {
+                char buf[96];
+                std::snprintf(buf, sizeof(buf), "%s %s %llu (d %llu p %llu)", line.empty() ? "" : ",", kFlushWhyNames[e.second], (unsigned long long)e.first,
+                              (unsigned long long)m_stats.flushDrawsBy[e.second], (unsigned long long)m_stats.flushPrimsBy[e.second]);
+                line += buf;
+                total += e.first;
+            }
+            if (!line.empty())
+                std::fprintf(stderr, "[gsgpu]   flush reasons (batches %llu; extra draws afail %llu range %llu):%s\n", (unsigned long long)total,
+                             (unsigned long long)m_stats.drawsAfailPass, (unsigned long long)m_stats.drawsBarrierRange, line.c_str());
+        }
+        {
+            std::vector<std::pair<uint64_t, std::string>> v;
+            for (const auto &kv : m_keyPairs)
+                v.emplace_back(kv.second, kv.first);
+            std::sort(v.rbegin(), v.rend());
+            for (size_t j = 0; j < v.size() && j < 8; ++j)
+                std::fprintf(stderr, "[gsgpu]   keypair %llu: %s\n", static_cast<unsigned long long>(v[j].first), v[j].second.c_str());
+        }
         for (const auto &kv : m_cpuReasons)
             std::fprintf(stderr, "[gsgpu]   cpu: %s x%llu\n", kv.first.c_str(), (unsigned long long)kv.second);
         if (!ps2xTexHdPictures().empty())
@@ -4405,7 +4631,20 @@ private:
             m_presentBufRequest = m_presentRequest;
         }
         if (m_glOk && m_shadow && (m_scale > 1 || autoScale()))
+        {
             presentHires(m_presentRequest);
+            // Reads were skipped and this present falls back to the GS-resolution picture: read it now.
+            if (!m_hiresShown && m_readsSkippedRun > 0 && !s_syncPresent)
+            {
+                ReadSlot &slot = m_readSlots[0];
+                if (slot.pending)
+                    collectRead(slot);
+                copyPresentPages(m_presentMask);
+                m_presentBufRequest = m_presentRequest;
+                m_readsSkippedRun = 0;
+                ++m_stats.readsSync;
+            }
+        }
         if (m_glOk && m_shadow && autoScale() && !s_syncPresent)
             autoScaleStep();
         m_presentRequested.store(false);
@@ -4416,7 +4655,7 @@ private:
     {
         if (!m_shadow)
             return;
-        flushDraw();
+        flushFor(FwPresentCopy);
         ensureCpu(mask);
         m_presentBuf.resize(m_shadowSize);
         for (int p = 0; p < kPages; ++p)
@@ -4635,6 +4874,11 @@ private:
         }
     }
 
+    static inline const int s_hiresReadEvery = []
+    {
+        const char *e = std::getenv("PS2X_GS_GPU_HIRES_READ_EVERY");
+        return e ? std::max(1, std::atoi(e)) : 8;
+    }();
     // PS2X_GS_GPU_SYNC_PRESENT=1: read the display pages synchronously at every present (no VBlank of latency).
     static inline const bool s_syncPresent = []
     {
@@ -4648,7 +4892,7 @@ private:
     {
         const double t0 = nowSeconds();
         ++m_stats.presents;
-        flushDraw();
+        flushFor(FwPresent);
         m_stats.flushMs += (nowSeconds() - t0) * 1000.0;
         timeGpuFrame();
         // With no readback left to wait on, nothing else keeps the worker from queueing frames faster than
@@ -4683,8 +4927,17 @@ private:
         }
         const PageMask mask = m_presentMask;
         const bool changed = (mask & m_presentChanged).any() || (mask & ~m_presentIssued).any();
+        // While the internal-resolution picture is shown, the GS-resolution one is only a fallback (and the
+        // page-0 context-frame check): read it every PS2X_GS_GPU_HIRES_READ_EVERY-th present (default 8, 1 = all).
+        if (changed && m_hiresShown && (m_scale > 1 || autoScale()) && ++m_readsSkippedRun < s_hiresReadEvery)
+        {
+            ++m_stats.readsSkipped;
+            m_stats.presentMs += (nowSeconds() - t0) * 1000.0;
+            return;
+        }
         if (changed)
         {
+            m_readsSkippedRun = 0;
             const double i0 = nowSeconds();
             issueRead(slot, mask);
             m_stats.issueMs += (nowSeconds() - i0) * 1000.0;
