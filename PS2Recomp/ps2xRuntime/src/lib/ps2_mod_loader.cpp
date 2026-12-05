@@ -473,6 +473,11 @@ namespace ps2x::mods
 #endif
         }
 
+        int apiNoHooks(uint32_t, S2RHookFn, S2RHookFn, void *)
+        {
+            return 0;
+        }
+
         struct CurrentMod
         {
             explicit CurrentMod(CodeMod &mod) : previous(g_current) { g_current = &mod; }
@@ -501,7 +506,7 @@ namespace ps2x::mods
         }
     }
 
-    void startCodeMods(uint8_t *rdram)
+    void startCodeMods(uint8_t *rdram, HookInstaller hookFunction)
     {
         static bool started = false;
         if (started)
@@ -569,6 +574,7 @@ namespace ps2x::mods
             api.game_frames = apiGameFrames;
             api.seconds = apiSeconds;
             api.notify = apiNotify;
+            api.hook_function = hookFunction ? hookFunction : apiNoHooks;
 
             int result = 0;
             {

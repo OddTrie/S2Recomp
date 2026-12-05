@@ -19,6 +19,9 @@ Mods that come with S2Recomp
   PerformanceHUD  (off)  Game and window frames per second in a corner (F8).
   MemoryTools     (off)  Search the game's memory for a value (money, needs...) and set or freeze it:
                          how you find the addresses a gameplay mod changes.
+  UnlimitedLots   (on)   No lot object limit ("fire code") in buy and build mode; F2 turns the limit
+                         back on without unloading the mod. The meter then shows an empty lot. A very
+                         full lot can still run the game out of memory: save first.
 
 Their source is in each folder's src/ folder.
 
@@ -60,7 +63,8 @@ Code mods
 
 A code mod is a DLL the game loads at start-up. It can draw text and windows over the game, add a
 section to the Mods menu (F2), read and write the game's memory, react to keys, keep settings in its
-mod.ini and swap memory cards. Everything it can use is in _sdk/s2r_mod_api.h, explained there.
+mod.ini, swap memory cards and hook the game's own functions (api->hook_function: your code runs
+before and/or after a game function; UnlimitedLots shows how). Everything it can use is in _sdk/s2r_mod_api.h, explained there.
 
 Make your first one:
 

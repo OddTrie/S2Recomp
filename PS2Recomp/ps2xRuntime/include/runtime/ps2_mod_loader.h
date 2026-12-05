@@ -53,7 +53,9 @@ namespace ps2x::mods
 
     // Code mods (s2r_mod_api.h), all on the host thread: started before the game thread, once per
     // frame shown, inside the debug UI's ImGui frame (ps2_debug_panel.cpp fills the S2RUi), at exit.
-    void startCodeMods(uint8_t *rdram);
+    // hookFunction backs api->hook_function (the runtime owns the function table); nullptr = no hooks.
+    using HookInstaller = int (*)(uint32_t address, S2RHookFn before, S2RHookFn after, void *user);
+    void startCodeMods(uint8_t *rdram, HookInstaller hookFunction = nullptr);
     void frameCodeMods();
     bool codeModsHaveUi();
     void drawCodeModsMenu(const S2RUi &ui); // the Mods menu (F2): each mod's S2R_ModMenu

@@ -29,6 +29,7 @@
 #include <fstream>
 #include <algorithm>
 #include <array>
+#include <utility>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -1427,6 +1428,121 @@ namespace
             return;
         }
         std::cerr << "[widescreen] 16:9 field of view enabled" << std::endl;
+    }
+}
+
+namespace
+{
+    // Function hooks for code mods (api->hook_function, s2r_mod_api.h). Each hooked function gets
+    // one trampoline from a fixed pool in its function-table slot; the trampoline runs the mods'
+    // before hooks, the original recompiled function, then their after hooks. A resume in the middle
+    // of the function (pc != its start) only runs the original. Hooks are added from S2R_ModInit,
+    // before the game thread starts, and never change afterwards.
+    struct ModHook
+    {
+        S2RHookFn before = nullptr;
+        S2RHookFn after = nullptr;
+        void *user = nullptr;
+    };
+
+    struct HookedFunction
+    {
+        uint32_t address = 0;
+        PS2Runtime::RecompiledFunction original = nullptr;
+        std::vector<ModHook> hooks;
+    };
+
+    constexpr size_t kMaxHookedFunctions = 64;
+    std::array<HookedFunction, kMaxHookedFunctions> s_hookedFunctions;
+    size_t s_hookedFunctionCount = 0;
+    PS2Runtime *s_hookRuntime = nullptr;
+    bool s_hooksOpen = false; // only while code mods start
+
+    void runHookedFunction(HookedFunction &hooked, uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (ctx->pc != hooked.address)
+        {
+            hooked.original(rdram, ctx, runtime);
+            return;
+        }
+        S2RHookCall call{};
+        call.function = hooked.address;
+        for (int i = 0; i < 4; ++i)
+            call.args[i] = GPR_U32(ctx, 4 + i);
+        call.return_address = GPR_U32(ctx, 31);
+        const S2RHookCall entry = call;
+        bool anyAfter = false;
+        for (const ModHook &hook : hooked.hooks)
+        {
+            anyAfter = anyAfter || hook.after;
+            if (hook.before)
+                hook.before(&call, hook.user);
+        }
+        for (int i = 0; i < 4; ++i)
+            if (call.args[i] != entry.args[i])
+                SET_GPR_U32(ctx, 4 + i, call.args[i]);
+
+        hooked.original(rdram, ctx, runtime);
+
+        if (!anyAfter || ctx->pc != entry.return_address)
+            return;
+        call = entry;
+        call.result = GPR_U32(ctx, 2);
+        const uint32_t result = call.result;
+        for (const ModHook &hook : hooked.hooks)
+            if (hook.after)
+                hook.after(&call, hook.user);
+        if (call.result != result)
+            SET_GPR_U32(ctx, 2, call.result);
+    }
+
+    template <size_t Index>
+    void hookTrampoline(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        runHookedFunction(s_hookedFunctions[Index], rdram, ctx, runtime);
+    }
+
+    template <size_t... Index>
+    constexpr std::array<PS2Runtime::RecompiledFunction, sizeof...(Index)> makeHookTrampolines(std::index_sequence<Index...>)
+    {
+        return {&hookTrampoline<Index>...};
+    }
+
+    constexpr auto kHookTrampolines = makeHookTrampolines(std::make_index_sequence<kMaxHookedFunctions>());
+
+    int installModHook(uint32_t address, S2RHookFn before, S2RHookFn after, void *user)
+    {
+        if (!s_hooksOpen || !s_hookRuntime || (!before && !after) || (address & 3u) != 0u)
+            return 0;
+        for (size_t i = 0; i < s_hookedFunctionCount; ++i)
+        {
+            if (s_hookedFunctions[i].address == address)
+            {
+                s_hookedFunctions[i].hooks.push_back({before, after, user});
+                return 1;
+            }
+        }
+        if (s_hookedFunctionCount >= kMaxHookedFunctions || !s_hookRuntime->hasFunction(address))
+            return 0;
+        HookedFunction &hooked = s_hookedFunctions[s_hookedFunctionCount];
+        hooked.address = address;
+        hooked.original = s_hookRuntime->lookupFunction(address);
+        if (!hooked.original || !s_hookRuntime->replaceFunction(address, kHookTrampolines[s_hookedFunctionCount]))
+        {
+            hooked = HookedFunction{};
+            return 0;
+        }
+        hooked.hooks.push_back({before, after, user});
+        ++s_hookedFunctionCount;
+        return 1;
+    }
+
+    void startCodeModsWithHooks(PS2Runtime &runtime, uint8_t *rdram)
+    {
+        s_hookRuntime = &runtime;
+        s_hooksOpen = true;
+        ps2x::mods::startCodeMods(rdram, &installModHook);
+        s_hooksOpen = false;
     }
 }
 
@@ -3653,7 +3769,7 @@ void PS2Runtime::run()
                             presenter.filter == HostFilter::Nearest ? TEXTURE_FILTER_POINT : TEXTURE_FILTER_BILINEAR);
 
     // Code mods start before the game does (a save-slot mod picks the memory card folders first).
-    ps2x::mods::startCodeMods(m_memory.getRDRAM());
+    startCodeModsWithHooks(*this, m_memory.getRDRAM());
 
     std::atomic<bool> gameThreadFinished{false};
 

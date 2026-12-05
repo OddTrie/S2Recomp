@@ -35,7 +35,7 @@ extern "C" {
 #define S2R_EXPORT __attribute__((visibility("default")))
 #endif
 
-#define S2R_MOD_API_VERSION 1
+#define S2R_MOD_API_VERSION 2
 
 /* Key codes for key_pressed / key_down (the same numbers as GLFW and raylib). */
 enum
@@ -84,6 +84,23 @@ typedef struct S2RUi
     int menu_open; /* the Mods menu (F2) is showing */
 } S2RUi;
 
+/* Function hooks (API version 2): run your code each time the game calls one of its functions.
+ * A hook runs on the GAME thread, in the middle of the game's code: keep it short, touch game memory
+ * through api->ram (api->read/api->write work too) and call no other api function from it.
+ *   before: runs before the function; args holds a0-a3 as the game passed them. Change an entry to
+ *           pass something else.
+ *   after:  runs once the function has returned; args holds a0-a3 as they were at entry (pointers to
+ *           the game's structures, for instance) and result holds v0. Change result to return
+ *           something else. Skipped when the call does not return straight to the caller. */
+typedef struct S2RHookCall
+{
+    uint32_t function;       /* PS2 address of the hooked function */
+    uint32_t args[4];        /* a0-a3 (low 32 bits) */
+    uint32_t result;         /* v0 (low 32 bits), after hooks only */
+    uint32_t return_address; /* ra: where the call returns to */
+} S2RHookCall;
+typedef void (*S2RHookFn)(S2RHookCall *call, void *user);
+
 typedef struct S2RModApi
 {
     int version; /* S2R_MOD_API_VERSION the game was built with */
@@ -126,6 +143,14 @@ typedef struct S2RModApi
 
     /* Shows a short message in the corner of the screen for a few seconds. */
     void (*notify)(const char *fmt, ...);
+
+    /* ---- API version 2 (check api->version >= 2 before using these) ---- */
+
+    /* Hooks the game function that starts at a PS2 address (see S2RHookCall). before or after may be
+     * NULL; user is passed back to them. Several mods may hook the same function: their hooks run in
+     * load order. Only from S2R_ModInit. Returns nonzero when the hook is in place. Check the
+     * instructions at the address with api->read first: another game version has other addresses. */
+    int (*hook_function)(uint32_t address, S2RHookFn before, S2RHookFn after, void *user);
 } S2RModApi;
 
 typedef int (*S2RModInitFn)(const S2RModApi *api);
