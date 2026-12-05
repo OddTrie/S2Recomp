@@ -30,6 +30,7 @@ memory cards, pads) running alongside it.
   load from or save to, so you can keep as many saves as you like.
 - **Mods** – file replacements, texture packs and code mods (C/C++ DLLs with an SDK). Comes with:
   - **PerformanceHUD** – FPS overlay
+  - **UnlimitedLots** – no lot object limit (fire code) in buy and build mode; toggle with F2
   - **MemoryTools** – search, set and freeze values in the game's memory
   - **HelloMod** – a starting point for writing your own code mod
 - **Windows and Linux** (including Steam Deck / SteamOS).
